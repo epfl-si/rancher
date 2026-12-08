@@ -1,0 +1,83 @@
+name: agent-image
+
+# Builds the modded cattle agent image (CATTLE_AGENT_ROLE patch — branch
+# agent-role-split) and publishes it to ghcr.io. Rationale and runtime
+# semantics: agent-image-build/NOTES.md and AGENT-SPLIT-PLAN.md.
+#
+# Published tags (multi-arch linux/amd64 + linux/arm64):
+#   ghcr.io/<owner>/rancher-agent:<RANCHER_VERSION>-<PATCH_REV>   rolling
+#   ghcr.io/<owner>/rancher-agent:sha-<commit>                    immutable
+#
+# After the first successful run, flip the ghcr package to public once
+# (Packages → rancher-agent → Package settings → Change visibility), or:
+#   gh api -X POST /orgs/<owner>/packages/container/rancher-agent/... (UI only)
+
+on:
+  push:
+    branches: [agent-role-split]
+  workflow_dispatch: {}
+
+concurrency:
+  group: agent-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RANCHER_VERSION: v2.16.0   # keep in lockstep with the upstream base image tag
+  PATCH_REV: agentrole.1     # bump when the patch changes (mutable rolling tag)
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            pkg/apis/go.sum
+            pkg/client/go.sum
+            pkg/plan/go.sum
+
+      - name: Build agent binaries (upstream flags, cross-compiled)
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -tags "k8s" \
+              -ldflags "-X main.VERSION=${RANCHER_VERSION} -extldflags -static -s" \
+              -o agent-image-build/agent-"${arch}" ./cmd/agent
+          done
+
+      - name: Unit tests (cmd/agent)
+        run: go test -tags "k8s" ./cmd/agent -run "TestAgentRole|TestIsClusterAgent"
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: agent-image-build
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/rancher-agent:${{ env.RANCHER_VERSION }}-${{ env.PATCH_REV }}
+            ghcr.io/${{ github.repository_owner }}/rancher-agent:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=Modded cattle agent (CATTLE_AGENT_ROLE tunnel/controllers split) on stock rancher-agent ${{ env.RANCHER_VERSION }}

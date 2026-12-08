@@ -120,6 +120,37 @@ func runCleanup(ctx context.Context) {
 	}
 }
 
+// agentRole resolves CATTLE_AGENT_ROLE: "tunnel", "controllers" or "both".
+//
+// Defaults, chosen so that every existing deployment shape keeps working when
+// the variable is absent:
+//   - node agents and the pre-bootstrap cluster agent must always hold the
+//     tunnel (kubectl exec/logs, session fallback, system chart bootstrap):
+//     "both";
+//   - regular cluster agents split by default: "controllers". In a split
+//     topology the tunnel is held by a dedicated tunnel-role agent, so a
+//     server-side re-render that drops this env degrades to the controllers
+//     half only, instead of reintroducing a second tunnel session.
+func agentRole() string {
+	role := strings.ToLower(strings.TrimSpace(os.Getenv("CATTLE_AGENT_ROLE")))
+	switch role {
+	case "tunnel", "controllers", "both":
+		return role
+	case "":
+		// no explicit role: pick the shape-aware default below
+	default:
+		logrus.Warnf("invalid CATTLE_AGENT_ROLE %q, ignoring", role)
+	}
+	if os.Getenv("CATTLE_PREBOOTSTRAP") == "true" || !isClusterAgent() {
+		return "both"
+	}
+	return "controllers"
+}
+
+func isClusterAgent() bool {
+	return strings.ToLower(os.Getenv("CATTLE_CLUSTER")) == "true"
+}
+
 func isConnect() bool {
 	if os.Getenv("CATTLE_AGENT_CONNECT") == "true" {
 		return true
@@ -139,6 +170,8 @@ func run(ctx context.Context) error {
 	topContext := signals.SetupSignalContext()
 
 	logrus.Infof("Rancher agent version %s is starting", VERSION)
+	role := agentRole()
+	logrus.Infof("Agent role: %q", role)
 	params, err := getParams()
 	if err != nil {
 		return err
@@ -290,6 +323,14 @@ func run(ctx context.Context) error {
 			exitCertWriter(ctx)
 		}
 
+		// CATTLE_AGENT_ROLE=tunnel only holds the tunnel session; the
+		// controllers (and the embedded rancher they live in) run in a
+		// separate controllers-role agent.
+		if role == "tunnel" {
+			logrus.Info("CATTLE_AGENT_ROLE=tunnel: holding tunnel session only, not starting controllers")
+			return nil
+		}
+
 		err = rancher.Run(topContext)
 		if err != nil {
 			logrus.Fatal(err)
@@ -300,6 +341,23 @@ func run(ctx context.Context) error {
 	go func() {
 		log.Println(http.ListenAndServe("localhost:6060", nil))
 	}()
+
+	// CATTLE_AGENT_ROLE=controllers runs the agent's controllers without the
+	// remotedialer tunnel: the tunnel session is expected to be held by a
+	// dedicated tunnel-role agent instead. Everything else (embedded rancher,
+	// controllers, leader election) starts exactly as in the default mode.
+	if role == "controllers" {
+		logrus.Info("CATTLE_AGENT_ROLE=controllers: skipping remotedialer tunnel, running controllers directly")
+		connected()
+		if writeCertsOnly {
+			exitCertWriter(topContext)
+		}
+		if err := rancher.Run(topContext); err != nil {
+			logrus.Fatal(err)
+		}
+		<-topContext.Done()
+		return nil
+	}
 
 	// Resolved before every attempt: the agent registers on its first
 	// connection and uses the plain path for each reconnect after that.
